@@ -135,6 +135,23 @@ pub struct Attribute {
     info: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Code {
+    pub max_stack: u16,
+    pub max_locals: u16,
+    pub code: Vec<u8>,
+    pub exceptions: Vec<Exception>,
+    pub attributes: Vec<Attribute>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exception {
+    start_pc: u16,
+    end_pc: u16,
+    handler_pc: u16,
+    catch_type: Option<ConstantIndex>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Method {
     access_flags: AccessFlags,
@@ -258,9 +275,121 @@ impl Class {
     //     todo!()
     // }
 
-    // fn get_constant(pool: &[Constant], index: ConstantIndex) -> Option<&Constant> {
-    //     pool.get(index.0.get() as usize - 1)
-    // }
+    pub fn get_constant(&self, index: ConstantIndex) -> Option<&Constant> {
+        self.constant_pool.get(index.0.get() as usize - 1)
+    }
+
+    pub fn get_method(&self, name: &str, descriptor: &str) -> Option<&Method> {
+        self.methods.iter().find(|m| {
+            let Constant::Utf8 { value } = self.get_constant(m.name_index).unwrap() else {
+                unreachable!();
+            };
+            if value != name {
+                return false;
+            }
+            let Constant::Utf8 { value } = self.get_constant(m.descriptor_index).unwrap() else {
+                unreachable!();
+            };
+            if value != descriptor {
+                return false;
+            }
+            true
+        })
+    }
+
+    fn get_attribute<'a>(&'a self, attrs: &'a [Attribute], name: &str) -> Option<&'a Attribute> {
+        attrs.iter().find(|a| {
+            let Constant::Utf8 { value } = self.get_constant(a.name_index).unwrap() else {
+                unreachable!()
+            };
+            value == name
+        })
+    }
+
+    pub fn get_and_parse_method_code(&self, method: &Method) -> Result<Code> {
+        let attribute = self
+            .get_attribute(&method.attributes, "Code")
+            .context("No code attribute")?;
+
+        let mut bytes = attribute.info.as_slice();
+        let code = Code::parse(&mut bytes).context("Failed to parse code")?;
+        Ok(code)
+    }
+
+    pub fn resolve_value(&self, index: ConstantIndex) -> Result<&str> {
+        let constant = self.get_constant(index).context("Failed to get constant")?;
+        let Constant::Utf8 { value } = constant else {
+            bail!("Invalid constant");
+        };
+        Ok(value)
+    }
+
+    fn resolve_ref(
+        &self,
+        class_index: ConstantIndex,
+        name_and_type_index: ConstantIndex,
+    ) -> Result<(&str, &str, &str)> {
+        let class = self
+            .get_constant(class_index)
+            .context("Failed to get class constant")?;
+
+        let name_and_type = self
+            .get_constant(name_and_type_index)
+            .context("Failed to get name and type constant")?;
+
+        let Constant::Class {
+            name_index: class_ni,
+        } = *class
+        else {
+            bail!("Invalid class constant");
+        };
+
+        let Constant::NameAndType {
+            name_index: field_ni,
+            descriptor_index,
+        } = *name_and_type
+        else {
+            bail!("Invalid name and type constant");
+        };
+
+        let class_name = self
+            .resolve_value(class_ni)
+            .context("Failed to get class name")?;
+
+        let ref_name = self
+            .resolve_value(field_ni)
+            .context("Failed to get field name")?;
+
+        let descriptor = self
+            .resolve_value(descriptor_index)
+            .context("Failed to get descriptor")?;
+
+        Ok((class_name, ref_name, descriptor))
+    }
+
+    pub fn resolve_field(&self, index: ConstantIndex) -> Result<(&str, &str, &str)> {
+        let constant = self.get_constant(index).context("Failed to get constant")?;
+        let Constant::Fieldref {
+            class_index,
+            name_and_type_index,
+        } = *constant
+        else {
+            bail!("Invalid constant");
+        };
+        self.resolve_ref(class_index, name_and_type_index)
+    }
+
+    pub fn resolve_method(&self, index: ConstantIndex) -> Result<(&str, &str, &str)> {
+        let constant = self.get_constant(index).context("Failed to get constant")?;
+        let Constant::Methodref {
+            class_index,
+            name_and_type_index,
+        } = *constant
+        else {
+            bail!("Invalid constant");
+        };
+        self.resolve_ref(class_index, name_and_type_index)
+    }
 }
 
 impl Version {
@@ -468,8 +597,69 @@ impl Method {
     }
 }
 
+impl Code {
+    fn parse(mut r: impl Read) -> Result<Self> {
+        let max_stack = r
+            .read_u16::<BigEndian>()
+            .context("Failed to read max stack")?;
+
+        let max_locals = r
+            .read_u16::<BigEndian>()
+            .context("Failed to read max locals")?;
+
+        let code_length = r
+            .read_u32::<BigEndian>()
+            .context("Failed to read code length")?;
+        let mut code = vec![0; code_length as usize];
+        r.read_exact(&mut code).context("Failed to read code")?;
+
+        let exceptions_length = r
+            .read_u16::<BigEndian>()
+            .context("Failed to read exception table length")?;
+
+        let exceptions = (0..exceptions_length)
+            .map(|_| {
+                let start_pc = r
+                    .read_u16::<BigEndian>()
+                    .context("Failed to read start pc")?;
+                let end_pc = r.read_u16::<BigEndian>().context("Failed to read end pc")?;
+                let handler_pc = r
+                    .read_u16::<BigEndian>()
+                    .context("Failed to read handler pc")?;
+                let catch_type = r
+                    .read_u16::<BigEndian>()
+                    .context("Failed to read catch type")?;
+                Ok(Exception {
+                    start_pc,
+                    end_pc,
+                    handler_pc,
+                    catch_type: ConstantIndex::try_new(catch_type),
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+            .context("Failed to read exceptions")?;
+
+        let attributes_count = r
+            .read_u16::<BigEndian>()
+            .context("Failed to read attributes count")?;
+
+        let attributes = (0..attributes_count)
+            .map(|_| Attribute::parse(&mut r))
+            .collect::<Result<Vec<_>>>()
+            .context("Failed to read attributes")?;
+
+        Ok(Self {
+            max_stack,
+            max_locals,
+            code,
+            exceptions,
+            attributes,
+        })
+    }
+}
+
 impl ConstantIndex {
-    fn try_new(index: u16) -> Option<Self> {
+    pub fn try_new(index: u16) -> Option<Self> {
         NonZeroU16::new(index).map(Self)
     }
 }
