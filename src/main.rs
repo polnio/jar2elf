@@ -7,6 +7,7 @@ mod transpose;
 use crate::args::Args;
 use anyhow::{Context as _, Result};
 use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -21,10 +22,16 @@ fn main() -> Result<()> {
     let ir = transpose::transpose(&class).context("Failed to transpose")?;
     dbg!(&ir);
 
-    let mut output_file = std::fs::File::create(&args.output_path)
+    let bytes = generate::generate(&ir);
+
+    let mut output_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o755)
+        .open(&args.output_path)
         .with_context(|| format!("Failed to create {}", args.output_path.display()))?;
 
-    let bytes = generate::generate(&ir);
     output_file
         .write_all(&bytes)
         .context("Failed to write to output file")?;
