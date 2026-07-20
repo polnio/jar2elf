@@ -4,6 +4,8 @@ use std::path::PathBuf;
 pub struct Args {
     pub path: PathBuf,
     // pub main_class: String,
+    #[clap(short, long, default_value = "a.out")]
+    pub output_path: PathBuf,
 }
 
 impl Args {

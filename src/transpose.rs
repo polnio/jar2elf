@@ -139,8 +139,8 @@ impl<'a> Transposer<'a> {
                 },
                 _ => unimplemented!(),
             };
-            self.outout
-                .push(ir::Instruction::Write(file, string.to_string()));
+            let string = format!("{}\n", string);
+            self.outout.push(ir::Instruction::Write(file, string));
             Ok(())
         } else {
             todo!()
